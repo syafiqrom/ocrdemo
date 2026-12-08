@@ -8,7 +8,6 @@ import android.view.View
 import android.widget.Button
 import android.widget.TextView
 import android.widget.LinearLayout
-import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.CameraSelector
@@ -106,7 +105,16 @@ class MainActivity : AppCompatActivity() {
             if (granted) {
                 startCamera()
             } else {
-                Toast.makeText(this, "Camera permission is needed", Toast.LENGTH_LONG).show()
+                Snackbar.make(
+                    findViewById(android.R.id.content),
+                    "Camera permission is needed",
+                    Snackbar.LENGTH_LONG
+                ).setAction("Settings") {
+                    startActivity(
+                        Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                            .setData(Uri.fromParts("package", packageName, null))
+                    )
+                }.show()
             }
         }
 
@@ -196,9 +204,9 @@ class MainActivity : AppCompatActivity() {
                 tilInput.error = "DO number must be 9 digits"
                 return
             }
-            // check if duplicate
             text in capturedDOs -> {
                 tilInput.error = "This DO number is already in the list"
+                showError("$text is already in the list")
                 return
             }
         }
@@ -208,6 +216,7 @@ class MainActivity : AppCompatActivity() {
         if (addNumbers(listOf(text))) {
             vibrateShort()
             etInput.text?.clear()
+            showSnack("Added $text", Color.parseColor("#2E7D32"))
         }
     }
 
@@ -257,7 +266,7 @@ class MainActivity : AppCompatActivity() {
                     imageAnalysis
                 )
             } catch (e: Exception) {
-                Toast.makeText(this, "Camera error: ${e.message}", Toast.LENGTH_LONG).show()
+                showError("Camera error: ${e.message}")
             }
         }, ContextCompat.getMainExecutor(this))
     }
@@ -457,9 +466,7 @@ class MainActivity : AppCompatActivity() {
         val now = System.currentTimeMillis()
         if (now - lastWarnTime < 4000) return
         lastWarnTime = now
-        Toast.makeText(this,
-            "Not connected. Open the correct page and the extension panel.",
-            Toast.LENGTH_LONG).show()
+        showError("Not connected. Open the correct page and the extension panel.")
     }
 
     private fun listenResults() {
@@ -497,7 +504,15 @@ class MainActivity : AppCompatActivity() {
         Snackbar.make(findViewById(android.R.id.content), message, Snackbar.LENGTH_SHORT)
             .setBackgroundTint(bgColor)
             .setTextColor(Color.WHITE)
-            .also { it.show() }
+            .also { snack ->
+                snack.view
+                    .findViewById<TextView>(com.google.android.material.R.id.snackbar_text)
+                    .apply {
+                        textSize = 16f          // in sp
+                        maxLines = 3            // allow wrapping for long messages
+                    }
+                snack.show()
+            }
     }
 
     private fun notifyDuplicate(number: String) {
@@ -508,5 +523,9 @@ class MainActivity : AppCompatActivity() {
         lastDupNumber = number
         lastDupTime = now
         showSnack("$number is already in the list", Color.parseColor("#C62828"))
+    }
+
+    private fun showError(message: String) {
+        showSnack(message, Color.parseColor("#C62828"))
     }
 }
