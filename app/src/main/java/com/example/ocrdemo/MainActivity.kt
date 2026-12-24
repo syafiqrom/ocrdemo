@@ -56,9 +56,7 @@ class MainActivity : AppCompatActivity() {
 
     private val db by lazy { FirebaseDatabase.getInstance(BuildConfig.DB_URL) }
 
-    private val dbRef by lazy {
-        db.getReference("lists/$secretCode/pending")
-    }
+    private val rootRef by lazy { db.getReference("lists/$secretCode") }
     private val recognizer =
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
 
@@ -78,9 +76,18 @@ class MainActivity : AppCompatActivity() {
     private var statusRef: DatabaseReference? = null
     private var statusListener: ValueEventListener? = null
 
-    // Results from the extension
-    private val doneNumbers = mutableSetOf<String>()
-    private val failedNumbers = mutableSetOf<String>()
+    // Whether the phone itself is connected to Firebase
+    private var connected = false
+    private var connectedRef: DatabaseReference? = null
+    private var connectedListener: ValueEventListener? = null
+
+    // Results from the extension (Firebase key -> DO number), null until loaded
+    private var doneEntries: Map<String, String>? = null
+    private var failedEntries: Map<String, String>? = null
+
+    // Number the camera just submitted; ignored until it has been out of view
+    private var heldNumber: String? = null
+    private var heldSeenAt = 0L
     private var doneRef: DatabaseReference? = null
     private var failedRef: DatabaseReference? = null
     private var doneListener: ValueEventListener? = null
@@ -153,6 +160,12 @@ class MainActivity : AppCompatActivity() {
             if (capturedDOs.isNotEmpty()) showDOs()
         }
 
+        SendTracker.onResult = { number, error ->
+            if (capturedDOs.isNotEmpty()) showDOs()
+            if (error == null) showSnack("Sent $number", Color.parseColor("#2E7D32"))
+            else showError("Could not send $number. Scan it again.")
+        }
+
         findViewById<MaterialToolbar>(R.id.topAppBar).setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 R.id.action_settings -> {
@@ -176,6 +189,7 @@ class MainActivity : AppCompatActivity() {
             previewCard.visibility = View.GONE
             inputGroup.visibility = View.VISIBLE
         }
+        listenConnection()
         listenStatus()
         listenResults()
         onCreateInputGroup()
@@ -204,7 +218,7 @@ class MainActivity : AppCompatActivity() {
                 tilInput.error = "DO number must be 9 digits"
                 return
             }
-            text in capturedDOs -> {
+            text in capturedDOs && !isRetryable(text) -> {
                 tilInput.error = "This DO number is already in the list"
                 showError("$text is already in the list")
                 return
@@ -216,7 +230,6 @@ class MainActivity : AppCompatActivity() {
         if (addNumbers(listOf(text))) {
             vibrateShort()
             etInput.text?.clear()
-            showSnack("Added $text", Color.parseColor("#2E7D32"))
         }
     }
 
@@ -305,7 +318,14 @@ class MainActivity : AppCompatActivity() {
             pendingNumber = null
             return
         }
-        if (candidate in capturedDOs) {
+        // Stops a number that fails while still in view from being resent in a loop
+        val now = System.currentTimeMillis()
+        if (candidate == heldNumber && now - heldSeenAt < 3000) {
+            heldSeenAt = now
+            pendingNumber = null
+            return
+        }
+        if (candidate in capturedDOs && !isRetryable(candidate)) {
             pendingNumber = null
             notifyDuplicate(candidate)      // new
             return
@@ -315,9 +335,8 @@ class MainActivity : AppCompatActivity() {
             pendingNumber = null
             if (addNumbers(listOf(candidate))) {
                 vibrateShort()
-                lastDupNumber = candidate
-                lastDupTime = System.currentTimeMillis()
-                showSnack("Added $candidate", Color.parseColor("#2E7D32"))
+                heldNumber = candidate
+                heldSeenAt = now
             }
         } else {
             pendingNumber = candidate
@@ -346,7 +365,21 @@ class MainActivity : AppCompatActivity() {
         inputGroup.visibility = View.GONE
     }
 
-    // Adds only valid, new numbers, and sends only those to Firebase
+    // A number can be submitted again if it failed or was never sent
+    private fun isRetryable(n: String) =
+        n !in SendTracker.sending &&
+                (n in SendTracker.unsent || failedEntries?.containsValue(n) == true)
+
+    // Queues the number and removes its old results in one atomic write
+    private fun send(number: String) {
+        val key = rootRef.child("pending").push().key ?: return
+        val updates = hashMapOf<String, Any?>("pending/$key" to number)
+        doneEntries?.forEach { (k, v) -> if (v == number) updates["done/$k"] = null }
+        failedEntries?.forEach { (k, v) -> if (v == number) updates["failed/$k"] = null }
+        SendTracker.send(rootRef, updates, number)
+    }
+
+    // Adds only valid numbers that are new or retryable, and sends those to Firebase
     private fun addNumbers(numbers: List<String>): Boolean {
         // check if the correct url and extension is opened
         if (!isExtensionReady()) {
@@ -356,9 +389,10 @@ class MainActivity : AppCompatActivity() {
 
         var added = false
         for (n in numbers) {
-            if (n.length == 9 && n.all { it.isDigit() } && n !in capturedDOs) {
+            if (n.length == 9 && n.all { it.isDigit() } && (n !in capturedDOs || isRetryable(n))) {
+                capturedDOs.remove(n)   // a retry moves to the top of the list
                 capturedDOs.add(n)
-                dbRef.push().setValue(n)
+                send(n)
                 added = true
             }
         }
@@ -377,8 +411,10 @@ class MainActivity : AppCompatActivity() {
             sb.append(n)
 
             val iconRes = when {
-                n in doneNumbers -> R.drawable.ic_check_circle
-                n in failedNumbers -> R.drawable.ic_cancel
+                n in SendTracker.sending -> null
+                n in SendTracker.unsent -> R.drawable.ic_cancel
+                doneEntries?.containsValue(n) == true -> R.drawable.ic_check_circle
+                failedEntries?.containsValue(n) == true -> R.drawable.ic_cancel
                 else -> null
             }
             if (iconRes != null) {
@@ -389,6 +425,8 @@ class MainActivity : AppCompatActivity() {
                     Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
                 )
             }
+            if (n in SendTracker.sending) sb.append("  sending…")
+            else if (n in SendTracker.unsent) sb.append(" not sent")
         }
         tvResult.text = sb
     }
@@ -403,6 +441,8 @@ class MainActivity : AppCompatActivity() {
     private fun clearList() {
         capturedDOs.clear()
         pendingNumber = null
+        heldNumber = null
+        SendTracker.clear()
         tvResult.text = "Recognized text will appear here"
     }
 
@@ -440,6 +480,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        SendTracker.onResult = null
+        connectedListener?.let { connectedRef?.removeEventListener(it) }
         statusListener?.let { statusRef?.removeEventListener(it) }
         doneListener?.let { doneRef?.removeEventListener(it) }
         failedListener?.let { failedRef?.removeEventListener(it) }
@@ -447,6 +489,17 @@ class MainActivity : AppCompatActivity() {
         recognizer.close()
         barcodeScanner.close()
         analysisExecutor.shutdown()
+    }
+
+    private fun listenConnection() {
+        connectedRef = db.getReference(".info/connected")
+        connectedListener = object : ValueEventListener {
+            override fun onDataChange(s: DataSnapshot) {
+                connected = s.getValue(Boolean::class.java) ?: false
+            }
+            override fun onCancelled(e: DatabaseError) {}
+        }
+        connectedRef!!.addValueEventListener(connectedListener!!)
     }
 
     private fun listenStatus() {
@@ -460,21 +513,27 @@ class MainActivity : AppCompatActivity() {
         statusRef!!.addValueEventListener(statusListener!!)
     }
 
-    private fun isExtensionReady() = statusReady
+    private fun isExtensionReady() =
+        connected && statusReady && doneEntries != null && failedEntries != null
 
     private fun warnNotReady() {
         val now = System.currentTimeMillis()
         if (now - lastWarnTime < 4000) return
         lastWarnTime = now
-        showError("Not connected. Open the correct page and the extension panel.")
+        showError(
+            if (!connected) "Phone is offline. Check your internet connection."
+            else "Not connected. Open the correct page and the extension panel."
+        )
     }
 
     private fun listenResults() {
         doneRef = db.getReference("lists/$secretCode/done")
         doneListener = object : ValueEventListener {
             override fun onDataChange(s: DataSnapshot) {
-                doneNumbers.clear()
-                s.children.forEach { c -> c.value?.toString()?.let { doneNumbers.add(it) } }
+                doneEntries = s.children.mapNotNull { c ->
+                    val k = c.key ?: return@mapNotNull null
+                    c.value?.toString()?.let { k to it }
+                }.toMap()
                 if (capturedDOs.isNotEmpty()) showDOs()
             }
             override fun onCancelled(e: DatabaseError) {}
@@ -484,10 +543,10 @@ class MainActivity : AppCompatActivity() {
         failedRef = db.getReference("lists/$secretCode/failed")
         failedListener = object : ValueEventListener {
             override fun onDataChange(s: DataSnapshot) {
-                failedNumbers.clear()
-                s.children.forEach { c ->
-                    c.child("number").value?.toString()?.let { failedNumbers.add(it) }
-                }
+                failedEntries = s.children.mapNotNull { c ->
+                    val k = c.key ?: return@mapNotNull null
+                    c.child("number").value?.toString()?.let { k to it }
+                }.toMap()
                 if (capturedDOs.isNotEmpty()) showDOs()
             }
             override fun onCancelled(e: DatabaseError) {}
